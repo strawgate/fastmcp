@@ -34,7 +34,9 @@ export default defineConfig<VisualtestsOptions>({
 			// Chromium rasterises a full-page capture in tiles within a GPU memory budget; on the
 			// longest pages (servers/tools is ~42,000 px) the default budget drops tiles near the
 			// bottom, at random, and the two captures differ. A larger budget keeps every tile.
-			args: ["--force-gpu-mem-available-mb=8192"],
+			// Partial raster repaints only the changed part of a tile, which on CI occasionally left
+			// antialiased card edges a shade different from a full repaint; repaint whole tiles.
+			args: ["--force-gpu-mem-available-mb=8192", "--disable-partial-raster"],
 		},
 	},
 	webServer: {
