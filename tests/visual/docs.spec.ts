@@ -37,15 +37,29 @@ async function prepare(page: Page): Promise<void> {
 }
 
 /**
- * The "On this page" list highlights the section in view, which it works out on scroll events.
- * Whether one arrives after the shell is unwrapped is a race, so send one, and wait for the
- * highlight to follow, so it always reflects the current scroll position.
+ * The "On this page" list highlights the section in view, which it works out on scroll events, a
+ * little later on a slow machine. Whether one arrives after the shell is unwrapped is a race, so
+ * send one, then wait until the highlight has stayed put for half a second (5 s at most), so it
+ * always reflects the current scroll position and can't move between the two captures.
  */
 async function syncTableOfContents(page: Page): Promise<void> {
 	await page.evaluate(async () => {
 		document.getElementById("content-container")?.dispatchEvent(new Event("scroll"));
 		window.dispatchEvent(new Event("scroll"));
-		for (let i = 0; i < 3; i++) await new Promise((resolve) => requestAnimationFrame(resolve));
+		const state = () => {
+			const list = document.getElementById("table-of-contents-content");
+			const active = list?.querySelector("a[data-active]")?.getAttribute("href");
+			const scroller = list?.closest("[data-component-part=scroll-area-viewport]");
+			return `${active}@${scroller?.scrollTop ?? 0}`;
+		};
+		let last = state();
+		let same = 0;
+		for (let i = 0; i < 50 && same < 5; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			const now = state();
+			same = now === last ? same + 1 : 0;
+			last = now;
+		}
 	});
 }
 

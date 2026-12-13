@@ -38,6 +38,8 @@ function parseUpload(log) {
 	}));
 	// "Build #7 changes_requested (1 changed, 0 added, 0 removed, 142 unchanged)"
 	const build = /Build #(\d+) ([a-z_]+)(?::[^(]*)? \((\d+) changed, (\d+) added, (\d+) removed, (\d+) unchanged\)/.exec(log);
+	const error = /^error: (.*)$/m.exec(log)?.[1];
+	if (!uploading.length && !build) return { error: error ?? "no result in the upload log" };
 	return {
 		images_sent: uploading.reduce((sum, u) => sum + u.sent, 0),
 		images_registered: uploading.reduce((sum, u) => sum + u.of, 0),
@@ -78,7 +80,8 @@ function report(runs) {
 	const tallest = shots.reduce((best, s) => (s.height > (best?.height ?? 0) ? s : best), undefined);
 	const unstable = shots.filter((s) => s.unstable).map((s) => s.name);
 	const max = (/** @type {string} */ key) => Math.max(0, ...runs.map((run) => run[key] ?? 0));
-	const uploads = runs.map((run) => run.upload).filter(Boolean);
+	const uploads = runs.map((run) => run.upload).filter((u) => u && !u.error);
+	const failures = [...new Set(runs.map((run) => run.upload?.error).filter(Boolean))];
 	const builds = uploads.map((u) => u.build).filter(Boolean);
 	// Every shard reports the same build; the last one to finish has its final counts.
 	const build = builds.find((b) => b.status !== "pending") ?? builds[0];
@@ -105,6 +108,7 @@ function report(runs) {
 		rows.push(["Images sent / registered", `${sent} / ${registered} (${registered - sent} already stored)`]);
 		rows.push(["Packs uploaded", String(uploads.reduce((acc, u) => acc + u.packs, 0))]);
 	}
+	if (failures.length) rows.push(["Upload failed", failures.join("; ")]);
 	if (build) {
 		rows.push([
 			"visualtests build",
