@@ -30,6 +30,7 @@ from flows.agentic_assign import (
     DECISION_TYPE,
     apply_assignments,
     decision_record,
+    failed_gate_runs,
     plan_assignments,
 )
 from flows.agentic_assign import (
@@ -48,7 +49,7 @@ from flows.agentic_burst import burst, burst_config, burst_line
 from flows.agentic_claims import claim_work
 from flows.agentic_digest import record_next_step
 from flows.agentic_freshness import revalidate
-from flows.agentic_github import can_write
+from flows.agentic_github import REPOSITORY, can_write
 from flows.agentic_intake import evidence_revision, upgrade_policy_outcomes
 from flows.agentic_labels import (
     CONFIG_VARIABLE,
@@ -60,7 +61,12 @@ from flows.agentic_labels import (
     triage_labels,
 )
 from flows.agentic_outcome import next_steps, subjects
-from flows.agentic_review_app import LABEL_PERMISSIONS, review_client
+from flows.agentic_review_app import (
+    ASSIGN_PERMISSIONS,
+    LABEL_PERMISSIONS,
+    RERUN_PERMISSIONS,
+    review_client,
+)
 from flows.agentic_stack import same_json
 from flows.agentic_stack_policy import Batch
 from flows.agentic_stack_runtime import (
@@ -70,7 +76,14 @@ from flows.agentic_stack_runtime import (
     intake_tools,
     secret_sync,
 )
-from flows.agentic_vouch import load_standing
+from flows.agentic_vouch import (
+    PASSWORD_BLOCK,
+    VOUCH,
+    SpaceStore,
+    burst_record,
+    load_standing,
+    vouch_config,
+)
 
 
 def latest(key: str, owner: UUID | None = None) -> dict | None:
@@ -162,6 +175,110 @@ def sender_burst(config: Intake, read: Callable[[str], object] = github) -> dict
         return burst(read, config.sender, trigger, limits, datetime.now(UTC))
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, KeyError):
         return None
+
+
+def note_burst(
+    sender: str, found: dict, read: Callable[[str], object] = github
+) -> None:
+    """Make the contributor graph skeptical of a sender the burst guard stopped.
+
+    Triage's edge runs out on its own, and any maintainer's edge outweighs it.
+    The graph is advisory: a failure here never stops the hold.
+    """
+    try:
+        config = vouch_config(Variable.get(CONFIG_VARIABLE, default={}))
+        if config.mode == "off":
+            return
+        user = read(f"users/{sender}")
+        if not isinstance(user, dict) or "id" not in user:
+            return
+        store = SpaceStore(config, lambda: secret_sync(PASSWORD_BLOCK))
+        store.append(VOUCH, burst_record(user, found, datetime.now(UTC), config))
+    except Exception as error:  # noqa: BLE001 - advisory, never fatal to intake
+        get_run_logger().warning("Contributor graph not updated: %s", error)
+
+
+IGNORED_LABEL = "ignored"
+
+
+def ignored_items(
+    numbers: list[int], live: Callable[[int], dict | None], standing
+) -> list[dict]:
+    """The open issues among `numbers` whose author the graph denounces.
+
+    Their PRs are the issue-link gate's to close; issues are triage's. Each
+    write names the issue and its author, so the run's record says who.
+    """
+    writes = []
+    for number in numbers:
+        current = live(number)
+        if not current or current.get("state") != "open" or "pull_request" in current:
+            continue
+        login = str((current.get("user") or {}).get("login") or "")
+        if login and standing(login) == "denounced":
+            writes.append({"issue_number": number, "author": login})
+    return writes
+
+
+def ignore_denounced(config: Intake, runtime: Runtime, owner: UUID) -> list[int]:
+    """Close, without a comment or a model run, issues from people the graph
+    denounces, and say which event items need no triage at all.
+
+    A maintainer reopening such an issue is their call; intake then triages it
+    like anyone's only if they also take back the denounce. Writes follow
+    `github_writes` under the `ignore` feature.
+    """
+    lookup = load_standing()
+    if lookup is None:
+        return []
+
+    def standing(login: str) -> str:
+        return lookup(login)["standing"]
+
+    if (
+        config.sender
+        and config.pull_requests
+        and standing(config.sender) == "denounced"
+    ):
+        return list(config.pull_requests)
+    try:
+        writes = ignored_items(list(config.issues), live_item, standing)
+        current_mode = mode(Variable.get(CONFIG_VARIABLE, default={}), "ignore")
+        if writes and current_mode == "on":
+            app = runtime.reviewer_app
+            if app is None:
+                raise ValueError(
+                    "Closing ignored issues requires the triage GitHub App"
+                )
+            with review_client(
+                app, secret_sync(app.private_key_block), permissions=LABEL_PERMISSIONS
+            ) as client:
+                for write in writes:
+                    number = write["issue_number"]
+                    client.request(
+                        f"repos/PrefectHQ/fastmcp/issues/{number}/labels",
+                        {"labels": [IGNORED_LABEL]},
+                    )
+                    client.request(
+                        f"repos/PrefectHQ/fastmcp/issues/{number}",
+                        {"state": "closed", "state_reason": "not_planned"},
+                        method="PATCH",
+                    )
+        if writes:
+            verb = "Closed" if current_mode == "on" else "Would close"
+            retain_markdown(
+                owner,
+                config.scope() + "-ignored",
+                "# Ignored by the contributor graph\n\n"
+                + "".join(
+                    f"- {verb} #{w['issue_number']} by {w['author']} ({current_mode})\n"
+                    for w in writes
+                ),
+            )
+        return [w["issue_number"] for w in writes]
+    except Exception as error:  # noqa: BLE001 - reported, never fatal to intake
+        get_run_logger().warning("Ignoring denounced authors failed: %s", error)
+        return []
 
 
 def hold_burst(config: Intake, runtime: Runtime, owner: UUID) -> None:
@@ -518,10 +635,17 @@ def triage_intake(
                 data={"skipped": "maintainer_sender", "sender": config.sender},
                 message=f"Skipped: {config.sender} is a maintainer",
             )
+        ignored = set(ignore_denounced(config, runtime, current.id))
+        if ignored and ignored >= {*config.issues, *config.pull_requests}:
+            return Completed(
+                data={"skipped": "denounced", "items": sorted(ignored)},
+                message="Skipped: the contributor graph denounces the author",
+            )
         if config.sender and (found := sender_burst(config)):
             # Edits and pushes to the crossing item rerun intake; announce once.
             claim = f"fastmcp-burst-{config.sender.lower()}-{found['crossing']}"
             if found["announce"] and latest(claim) is None:
+                note_burst(config.sender, found)
                 with get_client(sync_client=True) as client:
                     client.create_artifact(
                         ArtifactCreate(
@@ -643,10 +767,21 @@ def write_assignments(
             app = runtime.reviewer_app
             if app is None:
                 raise ValueError("Assignments require the triage GitHub App")
-            with review_client(
-                app, secret_sync(app.private_key_block), permissions=LABEL_PERMISSIONS
-            ) as client:
-                made = apply_assignments(ready, client.request, github)
+            key = secret_sync(app.private_key_block)
+
+            def rerun(head_sha: str) -> None:
+                runs = failed_gate_runs(github, head_sha)
+                if not runs:
+                    return
+                with review_client(app, key, permissions=RERUN_PERMISSIONS) as actions:
+                    for run in runs:
+                        actions.request(
+                            f"repos/{REPOSITORY}/actions/runs/{run}/rerun-failed-jobs",
+                            {},
+                        )
+
+            with review_client(app, key, permissions=ASSIGN_PERMISSIONS) as client:
+                made = apply_assignments(ready, client.request, github, rerun)
             now = datetime.now(UTC)
             with get_client(sync_client=True) as prefect:
                 for entry in made:
